@@ -1,0 +1,406 @@
+Document Metadata & Relationship Annotation System
+Cameron, this is a really interesting design problem — essentially you're building the authoring/curation layer that sits between raw documents and your RAG pipeline. Let me think through all the dimensions.
+
+The Core Problem
+When you chunk a document for embedding, you lose context. A chunk about "escrow disbursement timelines" doesn't inherently know it's governed by RESPA Section 10, that it contradicts a newer policy memo, or that it's the authoritative source for a specific customer-facing workflow. You need a way for a human (the admin) to inject that structural and relational knowledge before embedding, and have it travel with the chunk.
+
+Document Ingestion & Identification Layer
+Before any annotation happens, the system needs to understand what it's looking at. Think of this as a document profile that gets created on upload:
+Auto-detected metadata: document type (SOP, policy, regulation, customer letter, training material), authoring date, effective date, version, authoring entity (CFPB, internal compliance, servicing ops, etc.), jurisdiction.
+Admin-confirmed metadata: canonical document ID, lifecycle status (draft, active, superseded, archived), confidence level (authoritative source vs. reference material), intended audience, review cadence.
+This profile becomes the document-level context envelope — every chunk inherits it automatically.
+
+Semantic Chunking Strategy
+You mentioned future semantic chunking, so the design needs to anticipate how chunks get created. The key insight: the admin should be able to influence chunk boundaries, not just annotate after the fact.
+Think of a two-pass approach:
+Pass 1 — Algorithmic chunking: The system proposes chunk boundaries based on semantic similarity, heading structure, paragraph breaks, topic shifts. For SOPs, your atomic documentation methodology already gives you natural boundaries (each "atom" is a chunk candidate).
+Pass 2 — Admin review: The admin sees the proposed chunks in a UI and can merge, split, or adjust boundaries. This is critical because an algorithm might split a regulatory citation from the procedure it governs, which would be catastrophic for retrieval quality.
+The admin should also be able to pin chunk boundaries — marking them as "never split across this boundary" — which persists even if the document is re-chunked later with different parameters.
+
+The Annotation Model
+This is the heart of the system. Each chunk needs to carry several categories of metadata:
+1. Structural Metadata
+
+Section hierarchy (where does this chunk sit in the document's structure)
+Chunk sequence position (what comes before/after — important for multi-turn retrieval)
+Parent document reference
+Cross-references to other sections within the same document
+
+2. Semantic Tags
+
+Topic classifications (escrow, payoff, loss mitigation, etc.)
+Process stage mapping (which step in which workflow)
+Entity references (which systems, teams, roles are mentioned)
+Intent classification (instructional, definitional, procedural, exception-handling)
+
+3. Relationship Edges
+This is where it gets powerful. The admin should be able to draw typed, directional edges between chunks — both within and across documents:
+
+governed_by — this procedure chunk is governed by this regulatory chunk
+supersedes / superseded_by — version chain relationships
+contradicts — explicit conflict marking (huge for compliance)
+elaborates — this chunk provides detail for a higher-level chunk
+depends_on — procedural dependency (you can't do X without first doing Y)
+exception_to — this chunk describes an exception to a general rule
+triggers — completing this step triggers this other process
+see_also — soft associative link
+
+Each edge should carry its own metadata: who created it, when, confidence level, and optionally a natural language justification ("This SOP step must comply with RESPA Section 10(b) regarding escrow account analysis frequency").
+4. Legal & Regulatory Metadata
+Given Chase Home Lending's regulatory environment, this deserves its own treatment:
+
+Governing regulations: specific citations (RESPA, TILA, ECOA, state-specific statutes)
+Regulatory risk level: how sensitive is this content from a compliance perspective
+Audit trail requirements: does retrieval of this chunk need to be logged
+Disclosure obligations: if this content is surfaced to a customer-facing agent, are there required disclaimers
+Effective date / sunset date: regulatory content has temporal validity
+Jurisdiction scope: federal, state-specific, or both
+Consent requirements: does using this information require specific customer consent
+
+5. Retrieval Hints
+Metadata specifically designed to improve RAG performance:
+
+Canonical questions: what questions should this chunk answer? (admin-authored)
+Anti-queries: what questions should this chunk explicitly not be retrieved for (reduces false positives)
+Required co-retrieval: if this chunk is retrieved, these other chunks must also be included (e.g., always pair an exception with the rule it modifies)
+Retrieval priority weight: admin override for ranking importance
+
+
+How Context Stays With the Chunk
+This is the critical design decision. You have a few architectural options:
+Option A — Context Stuffing: Serialize all metadata into a text preamble that gets prepended to the chunk text before embedding. The embedding vector captures the metadata semantically. Simple but noisy, and you lose structured queryability.
+Option B — Dual Storage: Store the raw chunk text and its embedding in your vector store, but store all metadata in a structured store (graph DB or relational) linked by chunk ID. At retrieval time, you fetch the chunk and its metadata envelope, then inject both into the LLM context. This is cleaner but requires a join at query time.
+Option C — Hybrid: Embed a curated subset of metadata into the chunk text (document title, section hierarchy, governing regulation, canonical questions) to improve embedding quality. Store the full metadata graph separately for structured queries, filtering, and post-retrieval augmentation.
+Option C is almost certainly right for you. It gives you the best embedding quality while preserving the ability to do graph traversal, filtered retrieval ("only return chunks governed by RESPA"), and relationship-aware context assembly.
+
+The Admin UX (Conceptual)
+Think of the interface as having three panels:
+Left — Document Navigator: tree view of the document's structure, with chunks highlighted. Admin can adjust boundaries here.
+Center — Chunk Detail: the selected chunk's text, with inline annotation capabilities. Admin can highlight spans and tag them. Shows the metadata form below.
+Right — Relationship Graph: visual graph showing this chunk's edges to other chunks/documents. Admin can draw new edges by searching for target chunks. Think of it like a local neighborhood view of the knowledge graph, centered on the current chunk.
+Key interaction: the admin selects a chunk, sees what metadata has been auto-suggested vs. manually added, and can approve/reject/modify. Bulk operations matter — if a regulation changes, the admin needs to update all chunks linked to it in one action.
+
+Versioning & Lifecycle
+Documents change. When a document is updated:
+
+The system should diff against the previous version and identify which chunks changed
+Changed chunks get flagged for re-annotation
+Edges from unchanged chunks to changed chunks get flagged for review
+The admin sees a "review queue" of relationships that may be stale
+Old versions are archived but edges are preserved with temporal metadata (valid_from, valid_to)
+
+This is especially important for regulatory content where you may need to answer "what was the policy on X as of date Y."
+
+What Gets Embedded vs. What Gets Injected at Query Time
+This distinction matters for your embedding strategy:
+Embedded with the chunk (influences vector similarity):
+
+Document title and section path
+Governing regulation citations
+Canonical questions
+Process/workflow stage
+A one-sentence summary of the chunk's role
+
+Injected at retrieval time (enriches LLM context but doesn't affect similarity search):
+
+Full relationship graph neighborhood
+Legal disclaimers and audit requirements
+Contradiction warnings
+Required co-retrieval chunks
+Temporal validity information
+
+
+Considerations Specific to Your Context
+Atomic documentation alignment: Your existing atom model maps naturally to chunks. Each atom already has defined inputs, outputs, and relationships. The annotation system should import these as seed metadata rather than making the admin re-create them.
+Regulatory traceability: For Chase, you likely need an audit trail showing why a particular chunk was retrieved and served to an agent. The metadata graph gives you this — you can trace from a customer interaction back through the retrieved chunks to the governing regulations.
+Multi-modal chunks: Some mortgage documents include tables, forms, and calculations. Your chunk model needs to handle non-prose content and the metadata should indicate content type so the retrieval pipeline can handle rendering appropriately.
+Freshness signals: In a 10,000-person org, stale content is a real risk. Consider adding a "last validated" timestamp as metadata, and surfacing staleness warnings when chunks haven't been reviewed within their defined cadence.
+
+Want me to go deeper on any of these layers — particularly the graph schema for relationships, the embedding strategy for metadata inclusion, or the versioning model?yes go deeper on the design7:43 AMDeep Design: Document Metadata & Relationship Annotation System
+Let me go layer by layer and really think through the mechanics.
+
+1. The Chunk Identity Model
+Every chunk needs a stable, globally unique identity that survives re-chunking, document updates, and system migrations. This is more subtle than it sounds.
+The problem: If you chunk a document today and get 47 chunks, then someone edits paragraph 3 and you re-chunk, you might get 48 chunks. Every chunk ID downstream has shifted. All your edges are broken. All your annotations are orphaned.
+The solution: Decouple chunk identity from position. Each chunk gets a content-addressed ID (hash of its normalized text content) plus a semantic anchor — a human-readable, admin-assignable identifier like SOP-2024-ESCROW-ANALYSIS.step-4.exception-a. The semantic anchor is what edges attach to. When content changes, the content hash changes (triggering re-embedding) but the semantic anchor persists (preserving relationships).
+This gives you three tiers of identity:
+
+Document ID: doc:chase-hlr-sop-escrow-2024-v3
+Semantic Anchor: doc:chase-hlr-sop-escrow-2024-v3 > section:annual-analysis > step:4 > exception:a
+Content Hash: chunk:sha256:a4f2e8... (changes when text changes)
+
+The semantic anchor is the join key for the entire system. Edges, annotations, audit logs — everything references the anchor. The content hash tells you whether the underlying text has drifted from what was last annotated.
+Inheritance: Anchors are hierarchical. If you annotate section:annual-analysis with governed_by: RESPA-10b, every chunk nested under that section inherits that annotation unless explicitly overridden. This dramatically reduces annotation burden — the admin works at the appropriate level of abstraction and specificity flows downward.
+
+2. The Metadata Schema (Deep Cut)
+Think of metadata as living in four distinct layers, each with different authoring patterns, change frequencies, and consumption points.
+Layer 1: Provenance (immutable, system-generated)
+This is the birth certificate of the chunk. Once written, it never changes for that content version.
+
+Source document URI and version
+Ingestion timestamp
+Chunking algorithm and parameters used
+Original byte range in source document
+Document format (PDF, DOCX, HTML, structured data)
+OCR confidence score (if applicable)
+Language and encoding
+
+Why this matters: When an auditor asks "where did the AI get that answer," you need an unbroken chain from LLM response → retrieved chunk → source document → specific page and paragraph. Provenance metadata is that chain.
+Layer 2: Classification (semi-stable, human-confirmed)
+This is the "what is this chunk about" layer. It changes infrequently — mainly when documents are restructured or reclassified.
+
+Domain taxonomy: A controlled vocabulary specific to your mortgage operations. Not free-text tags. Think of a hierarchy: Servicing > Escrow > Analysis > Annual Review. This needs to be a managed taxonomy that the admin curates, not an open folksonomy.
+Content archetype: What kind of information is this chunk? This matters enormously for how a downstream LLM should use it:
+
+definition — defines a term or concept
+procedure — step-by-step instructions
+policy — states a rule or requirement
+criteria — conditions that must be met
+exception — carve-out from a general rule
+example — illustrative scenario
+calculation — formula or computational logic
+reference — pointer to external source
+guidance — recommended but not mandatory approach
+script — verbatim language to use with customers
+
+This archetype is critical because it tells the LLM how to use the chunk. A script chunk should be quoted nearly verbatim. A guidance chunk should inform but not constrain. A policy chunk should be treated as authoritative.
+Audience scope: Who is this content intended for? internal-ops, customer-facing-agent, compliance-team, customer-direct. This becomes a retrieval filter — a customer-facing chatbot should never surface internal-ops content.
+Confidence tier: How authoritative is this chunk?
+
+authoritative — this is THE source of truth
+interpretive — someone's analysis or interpretation of an authoritative source
+operational — practical guidance derived from policy
+informal — training notes, tribal knowledge, captured but not validated
+
+
+
+Layer 3: Relational (dynamic, admin-curated)
+This is the graph layer. I'll go deep on this in section 3.
+Layer 4: Retrieval Engineering (dynamic, tuned over time)
+This is metadata that exists purely to improve RAG performance. It's the admin's way of "steering" the retrieval system.
+
+Canonical queries (list of strings): "What are the requirements for annual escrow analysis?" — if a user query is semantically close to one of these, boost this chunk's retrieval score. Think of these as the admin telling the system "this chunk is the correct answer to these questions."
+Anti-queries (list of strings): "How do I open a new escrow account?" — this chunk is about escrow analysis, not account opening. If the query matches an anti-query, suppress this chunk. This is incredibly powerful for reducing false positives in domains with overlapping terminology.
+Required context (list of anchor IDs): If this chunk is retrieved, always also retrieve these companion chunks. Example: an exception chunk should always be accompanied by the rule it modifies. A calculation chunk should always be accompanied by the definition of its input variables.
+Mutual exclusion (list of anchor IDs): If this chunk is retrieved, do NOT also retrieve these chunks. Example: a superseded procedure and its replacement should never both appear in context — it'll confuse the LLM.
+Context preamble (admin-authored string): A one-to-two sentence framing statement that gets prepended to the chunk text before it enters the LLM context window. This is the admin's chance to give the LLM a heads-up: "The following describes the EXCEPTION to the standard escrow analysis timeline, applicable only when the borrower has filed a qualified written request under RESPA Section 6."
+This is arguably the single most powerful metadata field in the entire system. It lets the admin inject reasoning guidance that the chunk text alone doesn't contain.
+Embedding text override (optional string): Sometimes what you want to embed is different from the chunk's literal text. A table of numbers doesn't embed well, but a natural language description of what the table contains does. The admin can author an embedding-optimized version of the chunk while preserving the original text for LLM consumption.
+
+
+3. The Relationship Graph (Deep Design)
+Edge Schema
+Every edge in the graph has this structure:
+Edge {
+  source_anchor: semantic_anchor_id
+  target_anchor: semantic_anchor_id
+  relationship_type: enum (see below)
+  direction: enum [forward, bidirectional]
+  strength: enum [definitive, strong, suggestive]
+  
+  // Legal/compliance properties
+  regulatory_basis: string (optional — citation)
+  compliance_impact: enum [blocking, material, informational]
+  
+  // Provenance
+  created_by: user_id
+  created_at: timestamp
+  justification: string (why does this edge exist)
+  last_validated: timestamp
+  validation_cadence_days: integer
+  
+  // Lifecycle
+  status: enum [active, under_review, deprecated]
+  effective_from: date
+  effective_until: date (nullable)
+}
+Relationship Type Taxonomy
+This needs to be a closed, well-defined set — not free-text. Each type has specific semantics that the retrieval pipeline can reason about:
+Governance relationships (how rules constrain actions):
+
+governed_by — this procedure is subject to this regulation/policy
+implements — this operational chunk is the concrete implementation of this policy chunk
+constrained_by — this action has conditions defined elsewhere
+exempted_from — this chunk describes an exemption from a governing rule
+
+Temporal relationships (how content evolves):
+
+supersedes — this chunk replaces an older version
+amends — this chunk partially modifies another (not full replacement)
+effective_after — this chunk only applies after a certain condition/date
+sunset_by — this chunk will be invalidated by a future event
+
+Structural relationships (how content composes):
+
+elaborates — provides detail for a higher-level chunk
+summarizes — abstracts a more detailed chunk
+prerequisite_for — must be understood/completed before the target
+alternative_to — different approach to the same outcome
+
+Conflict relationships (critical for compliance):
+
+contradicts — direct conflict with another chunk
+tension_with — not a direct contradiction but creates ambiguity
+resolves — this chunk resolves a contradiction between two other chunks
+
+Process relationships (workflow mapping):
+
+triggers — completing this step initiates the target process
+feeds_into — output of this step is input to the target
+escalates_to — when this step fails or hits an exception, go to target
+parallel_with — these steps can/should happen concurrently
+
+Graph Traversal at Retrieval Time
+The edges aren't just documentation — they're operational. When the retrieval pipeline fetches a chunk, it should do a bounded graph traversal to assemble a context package:
+
+Fetch the directly retrieved chunks (vector similarity)
+For each retrieved chunk, traverse outward 1-2 hops along edges
+Apply rules based on edge types:
+
+governed_by edges → always include the governance target
+contradicts edges → include the contradicting chunk AND flag the conflict for the LLM
+prerequisite_for edges → include prerequisites
+supersedes edges → check temporal validity, only include the current version
+required_context (from retrieval metadata) → force inclusion
+mutual_exclusion → suppress conflicting chunks
+
+
+Assemble the final context package with a context manifest — a structured header that tells the LLM what it's looking at:
+
+You are being provided with 6 document chunks:
+- Chunk A (authoritative, procedure): Escrow Annual Analysis Steps
+  - GOVERNED BY: Chunk D (RESPA Section 10(b))
+  - NOTE: Chunk B describes an exception to this procedure
+- Chunk B (authoritative, exception): QWR Exception to Analysis Timeline
+  - EXCEPTION TO: Chunk A
+- Chunk C (operational, guidance): Handling Borrower Disputes During Analysis
+  - CONTEXT: This is operational guidance, not binding policy
+...
+This manifest is auto-generated from the metadata and edges. It gives the LLM a map of the territory before it reads the chunks. This is qualitatively different from just dumping chunks into context — it gives the model the structural reasoning that the admin has curated.
+
+4. The Legal Metadata Model
+Given your regulatory environment, this deserves its own dedicated treatment.
+Regulatory Citation Graph
+Don't just store "RESPA" as a tag. Model regulations as their own entities in the graph:
+RegulatoryNode {
+  citation: "12 CFR § 1024.17(c)(2)"
+  common_name: "RESPA Escrow Account Analysis"
+  regulatory_body: "CFPB"
+  effective_date: date
+  last_amended: date
+  jurisdiction: enum [federal, state:{code}]
+  enforcement_risk: enum [high, medium, low]
+  
+  // Link to full text (not embedded, but referenceable)
+  source_uri: url
+}
+These regulatory nodes become first-class citizens in the graph. Admin draws governed_by edges from procedure chunks to specific regulatory citations. This gives you:
+
+Impact analysis: When a regulation changes, you can instantly find every chunk governed by it
+Compliance coverage mapping: Which regulations have NO chunks implementing them? (gap analysis)
+Audit response: "Show me every procedure governed by RESPA Section 10" is a graph query, not a keyword search
+
+Disclosure & Risk Tagging
+Some chunks carry legal risk when surfaced in certain contexts:
+
+Requires disclaimer: If this chunk is included in a customer-facing response, this specific disclaimer text must also be included
+Not for customer distribution: This content should never appear in a response to a customer, even if semantically relevant
+Legal hold: This content is subject to litigation hold and cannot be modified or deleted
+PII sensitivity: This chunk describes processes involving PII — retrieval should be logged
+Fair lending sensitivity: This content touches on lending criteria — extra scrutiny on how it's used to avoid disparate impact concerns
+
+These aren't just tags — they're retrieval-time constraints that the pipeline enforces automatically.
+
+5. Versioning & Temporal Model
+Document Versioning
+When a document is updated, the system should NOT simply replace chunks. Instead:
+
+Diff detection: Compare new version against previous version at the chunk level (using semantic similarity, not just text diff — a rewording that preserves meaning shouldn't trigger a full re-annotation cycle)
+Change classification:
+
+cosmetic — wording change, no semantic shift → re-embed but preserve all metadata
+substantive — meaning changed → flag for admin review, temporarily mark old metadata as under_review
+structural — document reorganized → attempt to match old anchors to new locations, flag unmatched anchors for admin resolution
+addition — new content → create new anchors, suggest metadata based on sibling chunks
+deletion — content removed → mark anchors as deprecated, preserve edges in historical graph
+
+
+Edge impact analysis: For every changed chunk, identify all edges that touch it and present the admin with a review queue: "This chunk changed substantively. It has 12 edges to other chunks. Review whether these relationships still hold."
+
+Temporal Queries
+The system should support point-in-time queries: "What was the policy on escrow surplus refunds as of March 2024?" This requires:
+
+Every chunk version is preserved with validity dates
+Edges have temporal validity windows
+The retrieval pipeline accepts an optional as_of_date parameter
+When as_of_date is provided, the pipeline only considers chunks and edges that were active at that date
+
+This is not an edge case in mortgage lending — it's a core requirement for regulatory compliance, dispute resolution, and audit response.
+
+6. The Admin Workflow
+Annotation Efficiency
+The biggest risk to this system is that annotation becomes so burdensome that admins don't do it, and you end up with a beautifully designed schema that's 10% populated. Design for efficiency:
+Auto-suggestion: When a chunk is created, the system should propose metadata based on:
+
+Sibling chunks (nearby chunks in the same document)
+Similar chunks (semantically similar chunks from other documents)
+Document-level metadata (inherited properties)
+NLP extraction (named entity recognition for regulation citations, role references, system names)
+
+The admin's job should be review and correct, not author from scratch.
+Bulk operations: "Apply governed_by: RESPA-10b to all chunks in section 3" — not one at a time.
+Propagation rules: When the admin creates an edge from a section-level anchor, offer to propagate to all child chunks with appropriate inheritance markers.
+Validation workflows: Rather than requiring comprehensive upfront annotation, support a maturity model:
+
+Level 0: Auto-extracted metadata only
+Level 1: Admin has reviewed classification and archetype
+Level 2: Admin has curated edges and canonical queries
+Level 3: Legal/compliance has validated regulatory links
+Level 4: Retrieval engineering tuned based on usage analytics
+
+Each chunk displays its maturity level. Dashboards show coverage: "78% of escrow content is at Level 2+, but loss mitigation is only 34% at Level 1+."
+Feedback Loop from Retrieval
+Over time, the system should learn from retrieval performance:
+
+When a user asks a question and the right chunk ISN'T retrieved, that's a signal to add a canonical query
+When the wrong chunk IS retrieved, that's a signal to add an anti-query
+When an LLM response cites a chunk but uses it incorrectly, that's a signal to improve the context preamble
+When users consistently need follow-up information after getting a chunk, that's a signal to add required_context edges
+
+This feedback should surface as suggestions in the admin's review queue — closing the loop between retrieval quality and annotation quality.
+
+7. Embedding Strategy
+Given all this metadata, what actually gets embedded?
+Primary embedding (what goes into the vector store for similarity search):
+[Context Preamble, if exists]
+[Document Title] > [Section Path]
+[Content Archetype]: [Domain Taxonomy Path]
+[Governed by: regulation citations]
+[Canonical queries, as natural language]
+---
+[Actual chunk text, or embedding text override if provided]
+This gives you an embedding that captures not just what the chunk says, but what it's for, what it's about, and what questions it answers. The improvement in retrieval precision from this structured preamble is significant.
+Secondary embeddings (optional, for specialized retrieval):
+
+Embed canonical queries separately as "query-side" vectors — this enables asymmetric retrieval where you match user queries against purpose-statements rather than content
+Embed the context preamble alone as a "summary-side" vector — useful for high-level topic mapping
+
+Metadata as filters (structured fields in the vector store):
+
+audience_scope — filter at query time based on the calling application
+confidence_tier — boost authoritative sources
+effective_from / effective_until — temporal filtering
+domain_taxonomy — scoped search within a topic area
+content_archetype — "only return procedures" or "only return definitions"
+
+
+8. Open Design Questions to Resolve
+A few things I'd want you to think about before building:
+Granularity tension: Your atomic documentation model produces very granular atoms. RAG typically works better with chunks that have enough context to be self-contained. There may be tension between "each atom is a chunk" and "each chunk needs enough context to be useful in isolation." The context preamble and required_context edges partially solve this, but you may also want a concept of composite chunks — admin-defined groupings of atoms that form a retrieval unit.
+Graph database choice: The relationship model I've described is fundamentally a labeled property graph. You'll want a proper graph database (Neo4j, Amazon Neptune, or similar) alongside your vector store, not trying to shoehorn this into relational tables. The traversal patterns at retrieval time demand graph-native query capabilities.
+Who are the admins?: Is this SMEs in each business unit? A central knowledge engineering team? Compliance officers? The annotation workflow and permissions model changes dramatically based on who's doing the work. You might need role-based annotation — SMEs handle classification and process edges, compliance handles regulatory edges, retrieval engineers handle canonical queries and anti-queries.
+Scale arithmetic: How many documents, how many chunks, how many edges? If you're talking about hundreds of SOPs with thousands of atoms each, plus regulatory corpus, you could be looking at 50,000+ chunks with potentially hundreds of thousands of edges. The admin tooling needs to handle this scale — search, filter, bulk operations, not just a one-at-a-time UI.
+Conflict resolution protocol: When two chunks contradict each other and both have authoritative confidence, what happens? The system needs a defined escalation path — flag it, route to compliance, get a ruling, create a resolves edge from the ruling to both chunks.
+
+This design gives you a system where every chunk arriving at the LLM carries its full context: what it is, where it came from, what rules govern it, what it relates to, how to use it, and what caveats apply. The admin is essentially curating a knowledge graph that the RAG pipeline traverses, not just a document store it searches.
+Want me to go deeper on any specific layer — the graph traversal algorithm at retrieval time, the taxonomy management system, or the feedback loop architecture?
